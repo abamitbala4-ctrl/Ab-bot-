@@ -2,10 +2,19 @@
 package com.abamitbala.abbot
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+data class DetectedTextBlock(
+    val text: String,
+    val left: Int,
+    val top: Int,
+    val right: Int,
+    val bottom: Int
+)
 
 object ScreenTextRecognizer {
 
@@ -17,6 +26,9 @@ object ScreenTextRecognizer {
     var latestText: String = ""
 
     @Volatile
+    var latestBlocks: List<DetectedTextBlock> = emptyList()
+
+    @Volatile
     var isProcessing: Boolean = false
 
     fun analyze(
@@ -24,7 +36,7 @@ object ScreenTextRecognizer {
         onSuccess: (String) -> Unit,
         onError: (Exception) -> Unit
     ) {
-        if (isProcessing) return
+        if (isProcessing || bitmap.isRecycled) return
 
         isProcessing = true
 
@@ -33,18 +45,25 @@ object ScreenTextRecognizer {
         recognizer.process(image)
             .addOnSuccessListener { result: Text ->
 
-                val detectedText = result.text
+                latestText = result.text
 
-                latestText = detectedText
+                latestBlocks = result.textBlocks.mapNotNull { block ->
+                    val bounds: Rect = block.boundingBox ?: return@mapNotNull null
 
+                    DetectedTextBlock(
+                        text = block.text,
+                        left = bounds.left,
+                        top = bounds.top,
+                        right = bounds.right,
+                        bottom = bounds.bottom
+                    )
+                }
+
+                onSuccess(result.text)
                 isProcessing = false
-
-                onSuccess(detectedText)
             }
             .addOnFailureListener { error ->
-
                 isProcessing = false
-
                 onError(error)
             }
     }
