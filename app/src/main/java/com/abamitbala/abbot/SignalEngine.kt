@@ -1,10 +1,10 @@
 
 package com.abamitbala.abbot
 
+import kotlin.math.max
+
 enum class TradeSignal {
-    BUY,
-    SELL,
-    WAIT
+    BUY, SELL, WAIT
 }
 
 data class SignalResult(
@@ -21,22 +21,35 @@ object SignalEngine {
 
     fun analyze(candles: List<Candle>): SignalResult {
 
-        if (candles.size < 30) {
-            return waitResult("পর্যাপ্ত ক্যান্ডেল নেই")
+        if (candles.size < 50) {
+            return waitResult("কমপক্ষে ৫০টি ক্যান্ডেল প্রয়োজন")
         }
 
         val closes = candles.map { it.close }
 
-        val ema9 = ema(closes, 9)
-        val ema20 = ema(closes, 20)
-        val ema50 = ema(closes, 50)
+        if (closes.any { !it.isFinite() || it <= 0.0 }) {
+            return waitResult("ক্যান্ডেলের দাম যাচাই করা যায়নি")
+        }
+
+        val ema9Series = emaSeries(closes, 9)
+        val ema20Series = emaSeries(closes, 20)
+        val ema50Series = emaSeries(closes, 50)
+
+        val ema9 = ema9Series.last()
+        val ema20 = ema20Series.last()
+        val ema50 = ema50Series.last()
 
         val rsi = calculateRsi(closes, 14)
 
-        val macdLine = ema(closes, 12) - ema(closes, 26)
-        val signalLine = calculateMacdSignal(closes)
+        val ema12 = emaSeries(closes, 12)
+        val ema26 = emaSeries(closes, 26)
 
-        val macdHistogram = macdLine - signalLine
+        val macdLine = ema12.indices.map {
+            ema12[it] - ema26[it]
+        }
+
+        val signalLine = emaSeries(macdLine, 9)
+        val histogram = macdLine.last() - signalLine.last()
 
         var buyScore = 0
         var sellScore = 0
@@ -47,29 +60,38 @@ object SignalEngine {
         if (ema20 > ema50) buyScore++
         if (ema20 < ema50) sellScore++
 
-        if (rsi > 52 && rsi < 70) buyScore++
-        if (rsi < 48 && rsi > 30) sellScore++
+        if (rsi in 52.0..68.0) buyScore++
+        if (rsi in 32.0..48.0) sellScore++
 
-        if (macdHistogram > 0) buyScore++
-        if (macdHistogram < 0) sellScore++
+        if (histogram > 0.0) buyScore++
+        if (histogram < 0.0) sellScore++
 
-        val totalScore = maxOf(buyScore, sellScore)
-        val confidence = (totalScore * 20).coerceIn(0, 100)
+        val strongestScore = max(buyScore, sellScore)
+
+        val confidence = (strongestScore * 20)
+            .coerceIn(0, 100)
 
         val signal = when {
-            buyScore >= 4 && buyScore - sellScore >= 2 ->
+            buyScore >= 4 &&
+                    buyScore - sellScore >= 2 ->
                 TradeSignal.BUY
 
-            sellScore >= 4 && sellScore - buyScore >= 2 ->
+            sellScore >= 4 &&
+                    sellScore - buyScore >= 2 ->
                 TradeSignal.SELL
 
             else -> TradeSignal.WAIT
         }
 
         val reason = when (signal) {
-            TradeSignal.BUY -> "Bullish trend confirmation"
-            TradeSignal.SELL -> "Bearish trend confirmation"
-            TradeSignal.WAIT -> "দিক নিশ্চিত নয়"
+            TradeSignal.BUY ->
+                "Bullish EMA, RSI and MACD confirmation"
+
+            TradeSignal.SELL ->
+                "Bearish EMA, RSI and MACD confirmation"
+
+            TradeSignal.WAIT ->
+                "দিক নিশ্চিত করার মতো পর্যাপ্ত মিল নেই"
         }
 
         return SignalResult(
@@ -79,21 +101,24 @@ object SignalEngine {
             emaFast = ema9,
             emaSlow = ema20,
             rsi = rsi,
-            macd = macdHistogram
+            macd = histogram
         )
     }
 
-    private fun ema(
+    private fun emaSeries(
         values: List<Double>,
         period: Int
-    ): Double {
+    ): List<Double> {
 
         val multiplier = 2.0 / (period + 1)
+        val result = mutableListOf<Double>()
 
-        var result = values.first()
+        var current = values.first()
+        result.add(current)
 
         for (value in values.drop(1)) {
-            result = (value - result) * multiplier + result
+            current = (value - current) * multiplier + current
+            result.add(current)
         }
 
         return result
@@ -110,12 +135,12 @@ object SignalEngine {
         var losses = 0.0
 
         for (i in 1..period) {
-            val difference = values[i] - values[i - 1]
+            val change = values[i] - values[i - 1]
 
-            if (difference > 0) {
-                gains += difference
+            if (change > 0) {
+                gains += change
             } else {
-                losses += -difference
+                losses += -change
             }
         }
 
@@ -123,41 +148,24 @@ object SignalEngine {
         var averageLoss = losses / period
 
         for (i in period + 1 until values.size) {
-            val difference = values[i] - values[i - 1]
+            val change = values[i] - values[i - 1]
 
             averageGain =
                 (averageGain * (period - 1) +
-                        maxOf(difference, 0.0)) / period
+                        max(change, 0.0)) / period
 
             averageLoss =
                 (averageLoss * (period - 1) +
-                        maxOf(-difference, 0.0)) / period
+                        max(-change, 0.0)) / period
         }
 
-        if (averageLoss == 0.0) return 100.0
+        if (averageLoss == 0.0) {
+            return if (averageGain == 0.0) 50.0 else 100.0
+        }
 
         val rs = averageGain / averageLoss
 
         return 100.0 - (100.0 / (1.0 + rs))
-    }
-
-    private fun calculateMacdSignal(
-        values: List<Double>
-    ): Double {
-
-        if (values.size < 35) return 0.0
-
-        val multiplier = 2.0 / 10.0
-
-        var macd = 0.0
-        var signal = 0.0
-
-        for (value in values) {
-            macd = ema(values, 12) - ema(values, 26)
-            signal = (macd - signal) * multiplier + signal
-        }
-
-        return signal
     }
 
     private fun waitResult(reason: String): SignalResult {
