@@ -7,10 +7,25 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
+
+object ScreenFrameStore {
+    @Volatile
+    var latestBitmap: Bitmap? = null
+
+    @Volatile
+    var lastFrameTime: Long = 0L
+}
 
 class ScreenCaptureService : Service() {
 
@@ -25,6 +40,10 @@ class ScreenCaptureService : Service() {
     }
 
     private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+    private var handlerThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -34,54 +53,176 @@ class ScreenCaptureService : Service() {
         startId: Int
     ): Int {
 
-        if (intent?.action == ACTION_STOP) {
-            stopCapture()
-            return START_NOT_STICKY
-        }
+        when (intent?.action) {
 
-        if (intent?.action == ACTION_START) {
-            startForegroundNotification()
-
-            val resultCode = intent.getIntExtra(
-                EXTRA_RESULT_CODE, 0
-            )
-
-            val resultData = if (Build.VERSION.SDK_INT >= 33) {
-                intent.getParcelableExtra(
-                    EXTRA_RESULT_DATA,
-                    Intent::class.java
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(EXTRA_RESULT_DATA)
-            }
-
-            if (resultData == null) {
-                stopSelf()
+            ACTION_STOP -> {
+                stopCapture()
                 return START_NOT_STICKY
             }
 
-            val manager = getSystemService(
-                MEDIA_PROJECTION_SERVICE
-            ) as MediaProjectionManager
+            ACTION_START -> {
+                if (mediaProjection != null) {
+                    return START_NOT_STICKY
+                }
 
-            mediaProjection = manager.getMediaProjection(
-                resultCode,
-                resultData
-            )
+                startForegroundNotification()
 
-            mediaProjection?.registerCallback(
-                object : MediaProjection.Callback() {
-                    override fun onStop() {
-                        mediaProjection = null
-                        stopSelf()
+                val resultCode = intent.getIntExtra(
+                    EXTRA_RESULT_CODE,
+                    0
+                )
+
+                val resultData: Intent? =
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(
+                            EXTRA_RESULT_DATA,
+                            Intent::class.java
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(EXTRA_RESULT_DATA)
                     }
-                },
-                null
-            )
+
+                if (resultCode != RESULT_OK || resultData == null) {
+                    stopCapture()
+                    return START_NOT_STICKY
+                }
+
+                try {
+                    startScreenCapture(resultCode, resultData)
+                } catch (e: Exception) {
+                    stopCapture()
+                }
+            }
         }
 
         return START_NOT_STICKY
+    }
+
+    private fun startScreenCapture(
+        resultCode: Int,
+        resultData: Intent
+    ) {
+        val manager = getSystemService(
+            MEDIA_PROJECTION_SERVICE
+        ) as MediaProjectionManager
+
+        val projection = manager.getMediaProjection(
+            resultCode,
+            resultData
+        ) ?: throw IllegalStateException("Projection unavailable")
+
+        mediaProjection = projection
+
+        projection.registerCallback(
+            object : MediaProjection.Callback() {
+                override fun onStop() {
+                    mediaProjection = null
+                    releaseCaptureResources()
+                    stopForeground(true)
+                    stopSelf()
+                }
+            },
+            Handler(mainLooper)
+        )
+
+        val metrics = resources.displayMetrics
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        if (width <= 0 || height <= 0) {
+            throw IllegalStateException("Invalid screen size")
+        }
+
+        handlerThread = HandlerThread(
+            "ABBotScreenCapture"
+        ).apply {
+            start()
+        }
+
+        captureHandler = Handler(handlerThread!!.looper)
+
+        imageReader = ImageReader.newInstance(
+            width,
+            height,
+            android.graphics.PixelFormat.RGBA_8888,
+            2
+        )
+
+        imageReader?.setOnImageAvailableListener(
+            { reader ->
+                processScreenFrame(reader)
+            },
+            captureHandler
+        )
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "AB_BOT_SCREEN",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            captureHandler
+        )
+    }
+
+    private fun processScreenFrame(reader: ImageReader) {
+        var image: Image? = null
+
+        try {
+            image = reader.acquireLatestImage() ?: return
+
+            val plane = image.planes[0]
+            val buffer = plane.buffer
+            val pixelStride = plane.pixelStride
+            val rowStride = plane.rowStride
+
+            val width = image.width
+            val height = image.height
+
+            val rowPadding =
+                rowStride - pixelStride * width
+
+            val paddedWidth =
+                width + rowPadding / pixelStride
+
+            val fullBitmap = Bitmap.createBitmap(
+                paddedWidth,
+                height,
+                Bitmap.Config.ARGB_8888
+            )
+
+            buffer.rewind()
+            fullBitmap.copyPixelsFromBuffer(buffer)
+
+            val croppedBitmap = Bitmap.createBitmap(
+                fullBitmap,
+                0,
+                0,
+                width,
+                height
+            )
+
+            fullBitmap.recycle()
+
+            val oldBitmap = ScreenFrameStore.latestBitmap
+
+            ScreenFrameStore.latestBitmap = croppedBitmap
+            ScreenFrameStore.lastFrameTime =
+                System.currentTimeMillis()
+
+            if (oldBitmap != null && !oldBitmap.isRecycled) {
+                oldBitmap.recycle()
+            }
+
+        } catch (e: Exception) {
+            // Ignore a damaged frame and wait for the next one.
+        } finally {
+            image?.close()
+        }
     }
 
     private fun startForegroundNotification() {
@@ -98,22 +239,23 @@ class ScreenCaptureService : Service() {
             manager.createNotificationChannel(channel)
         }
 
-        val notification = if (Build.VERSION.SDK_INT >= 26) {
-            Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("AB BOT")
-                .setContentText("Screen capture service active")
-                .setSmallIcon(android.R.drawable.ic_menu_view)
-                .build()
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-                .setContentTitle("AB BOT")
-                .setContentText("Screen capture service active")
-                .setSmallIcon(android.R.drawable.ic_menu_view)
-                .build()
-        }
+        val notification =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, CHANNEL_ID)
+                    .setContentTitle("AB BOT")
+                    .setContentText("Screen capture is running")
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .build()
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+                    .setContentTitle("AB BOT")
+                    .setContentText("Screen capture is running")
+                    .setSmallIcon(android.R.drawable.ic_menu_view)
+                    .build()
+            }
 
-        if (Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -124,16 +266,45 @@ class ScreenCaptureService : Service() {
         }
     }
 
+    private fun releaseCaptureResources() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+
+        imageReader?.setOnImageAvailableListener(null, null)
+        imageReader?.close()
+        imageReader = null
+
+        handlerThread?.quitSafely()
+        handlerThread = null
+        captureHandler = null
+
+        ScreenFrameStore.latestBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+
+        ScreenFrameStore.latestBitmap = null
+        ScreenFrameStore.lastFrameTime = 0L
+    }
+
     private fun stopCapture() {
-        mediaProjection?.stop()
+        val projection = mediaProjection
         mediaProjection = null
+
+        releaseCaptureResources()
+
+        projection?.stop()
+
         stopForeground(true)
         stopSelf()
     }
 
     override fun onDestroy() {
-        mediaProjection?.stop()
+        val projection = mediaProjection
         mediaProjection = null
+
+        releaseCaptureResources()
+        projection?.stop()
+
         super.onDestroy()
     }
 }
