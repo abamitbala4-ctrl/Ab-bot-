@@ -3,7 +3,7 @@ package com.abamitbala.abbot
 
 import android.graphics.Bitmap
 import android.graphics.Color
-import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -23,87 +23,116 @@ object CandleAnalyzer {
         chartLeft: Int = 0,
         chartTop: Int = 0,
         chartRight: Int = bitmap.width,
-        chartBottom: Int = bitmap.height
+        chartBottom: Int = bitmap.height,
+        calibration: PriceScaleCalibration? = null
     ): List<Candle> {
 
-        if (bitmap.isRecycled) return emptyList()
+        if (bitmap.isRecycled || calibration == null) {
+            return emptyList()
+        }
 
         val left = chartLeft.coerceIn(0, bitmap.width - 1)
         val right = chartRight.coerceIn(left + 1, bitmap.width)
         val top = chartTop.coerceIn(0, bitmap.height - 1)
         val bottom = chartBottom.coerceIn(top + 1, bitmap.height)
 
-        val candles = mutableListOf<Candle>()
-
-        val columnGroups = mutableListOf<Pair<Int, Int>>()
-        var groupStart = -1
-        var previousX = -1
+        val activeColumns = mutableListOf<Int>()
 
         for (x in left until right) {
-            var coloredPixels = 0
+            var count = 0
 
-            for (y in top until bottom step 2) {
-                val color = bitmap.getPixel(x, y)
-
-                if (isCandleColor(color)) {
-                    coloredPixels++
+            for (y in top until bottom) {
+                if (isCandleColor(bitmap.getPixel(x, y))) {
+                    count++
                 }
             }
 
-            if (coloredPixels >= 2) {
-                if (groupStart == -1) groupStart = x
-                previousX = x
-            } else if (groupStart != -1) {
-                if (previousX - groupStart >= 1) {
-                    columnGroups.add(groupStart to previousX)
-                }
-                groupStart = -1
+            if (count >= 2) {
+                activeColumns.add(x)
             }
         }
 
-        if (groupStart != -1 &&
-            previousX - groupStart >= 1
-        ) {
-            columnGroups.add(groupStart to previousX)
+        if (activeColumns.isEmpty()) return emptyList()
+
+        val groups = mutableListOf<Pair<Int, Int>>()
+        var start = activeColumns.first()
+        var previous = start
+
+        for (x in activeColumns.drop(1)) {
+            if (x > previous + 1) {
+                groups.add(start to previous)
+                start = x
+            }
+            previous = x
         }
 
-        for ((startX, endX) in columnGroups) {
+        groups.add(start to previous)
 
-            val centerX = (startX + endX) / 2
+        val candles = mutableListOf<Candle>()
 
+        for ((startX, endX) in groups) {
+
+            val rowCounts = IntArray(bottom - top)
             var minY = bottom
             var maxY = top
-            var bullishPixels = 0
-            var bearishPixels = 0
+            var greenPixels = 0
+            var redPixels = 0
 
             for (x in startX..endX) {
                 for (y in top until bottom) {
 
                     val color = bitmap.getPixel(x, y)
 
-                    if (isCandleColor(color)) {
-                        minY = min(minY, y)
-                        maxY = max(maxY, y)
+                    if (!isCandleColor(color)) continue
 
-                        if (isBullishColor(color)) {
-                            bullishPixels++
-                        } else {
-                            bearishPixels++
-                        }
+                    rowCounts[y - top]++
+
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+
+                    if (isBullishColor(color)) {
+                        greenPixels++
+                    } else {
+                        redPixels++
                     }
                 }
             }
 
             if (minY >= maxY) continue
 
-            val bullish = bullishPixels > bearishPixels
+            val width = endX - startX + 1
+            val bodyThreshold = max(1, ceil(width * 0.5).toInt())
 
-            // Screen coordinates only, not actual market prices.
-            val high = (bottom - minY).toDouble()
-            val low = (bottom - maxY).toDouble()
+            var bodyTop = -1
+            var bodyBottom = -1
 
-            val open = if (bullish) low else high
-            val close = if (bullish) high else low
+            for (index in rowCounts.indices) {
+                if (rowCounts[index] >= bodyThreshold) {
+                    val y = top + index
+
+                    if (bodyTop == -1) bodyTop = y
+                    bodyBottom = y
+                }
+            }
+
+            if (bodyTop < 0 || bodyBottom <= bodyTop) continue
+
+            val bullish = greenPixels > redPixels
+
+            val high = calibration.priceAt(minY) ?: continue
+            val low = calibration.priceAt(maxY) ?: continue
+
+            val openY = if (bullish) bodyBottom else bodyTop
+            val closeY = if (bullish) bodyTop else bodyBottom
+
+            val open = calibration.priceAt(openY) ?: continue
+            val close = calibration.priceAt(closeY) ?: continue
+
+            if (high <= low) continue
+
+            if (open !in low..high || close !in low..high) {
+                continue
+            }
 
             candles.add(
                 Candle(
@@ -112,7 +141,7 @@ object CandleAnalyzer {
                     low = low,
                     close = close,
                     bullish = bullish,
-                    centerX = centerX
+                    centerX = (startX + endX) / 2
                 )
             )
         }
@@ -125,13 +154,15 @@ object CandleAnalyzer {
         val green = Color.green(color)
         val blue = Color.blue(color)
 
-        val bullish = green > red * 1.15 &&
-                green > blue * 1.10 &&
-                green > 70
+        val bullish =
+            green > red * 1.15 &&
+            green > blue * 1.10 &&
+            green > 70
 
-        val bearish = red > green * 1.15 &&
-                red > blue * 1.10 &&
-                red > 70
+        val bearish =
+            red > green * 1.15 &&
+            red > blue * 1.10 &&
+            red > 70
 
         return bullish || bearish
     }
