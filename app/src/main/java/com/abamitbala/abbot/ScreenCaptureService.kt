@@ -1,6 +1,7 @@
 
 package com.abamitbala.abbot
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,7 +11,6 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -18,14 +18,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
-
-object ScreenFrameStore {
-    @Volatile
-    var latestBitmap: Bitmap? = null
-
-    @Volatile
-    var lastFrameTime: Long = 0L
-}
 
 class ScreenCaptureService : Service() {
 
@@ -44,6 +36,7 @@ class ScreenCaptureService : Service() {
     private var imageReader: ImageReader? = null
     private var handlerThread: HandlerThread? = null
     private var captureHandler: Handler? = null
+    private var lastOcrTime = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -54,7 +47,6 @@ class ScreenCaptureService : Service() {
     ): Int {
 
         when (intent?.action) {
-
             ACTION_STOP -> {
                 stopCapture()
                 return START_NOT_STICKY
@@ -68,8 +60,7 @@ class ScreenCaptureService : Service() {
                 startForegroundNotification()
 
                 val resultCode = intent.getIntExtra(
-                    EXTRA_RESULT_CODE,
-                    0
+                    EXTRA_RESULT_CODE, 0
                 )
 
                 val resultData: Intent? =
@@ -83,7 +74,9 @@ class ScreenCaptureService : Service() {
                         intent.getParcelableExtra(EXTRA_RESULT_DATA)
                     }
 
-                if (resultCode != RESULT_OK || resultData == null) {
+                if (resultCode != Activity.RESULT_OK ||
+                    resultData == null
+                ) {
                     stopCapture()
                     return START_NOT_STICKY
                 }
@@ -131,15 +124,9 @@ class ScreenCaptureService : Service() {
         val height = metrics.heightPixels
         val density = metrics.densityDpi
 
-        if (width <= 0 || height <= 0) {
-            throw IllegalStateException("Invalid screen size")
-        }
-
         handlerThread = HandlerThread(
-            "ABBotScreenCapture"
-        ).apply {
-            start()
-        }
+            "ABBotCapture"
+        ).apply { start() }
 
         captureHandler = Handler(handlerThread!!.looper)
 
@@ -151,9 +138,7 @@ class ScreenCaptureService : Service() {
         )
 
         imageReader?.setOnImageAvailableListener(
-            { reader ->
-                processScreenFrame(reader)
-            },
+            { reader -> processScreenFrame(reader) },
             captureHandler
         )
 
@@ -170,11 +155,13 @@ class ScreenCaptureService : Service() {
     }
 
     private fun processScreenFrame(reader: ImageReader) {
-        var image: Image? = null
+        val image = try {
+            reader.acquireLatestImage()
+        } catch (e: Exception) {
+            null
+        } ?: return
 
         try {
-            image = reader.acquireLatestImage() ?: return
-
             val plane = image.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
@@ -182,12 +169,8 @@ class ScreenCaptureService : Service() {
 
             val width = image.width
             val height = image.height
-
-            val rowPadding =
-                rowStride - pixelStride * width
-
             val paddedWidth =
-                width + rowPadding / pixelStride
+                width + (rowStride - pixelStride * width) / pixelStride
 
             val fullBitmap = Bitmap.createBitmap(
                 paddedWidth,
@@ -206,22 +189,70 @@ class ScreenCaptureService : Service() {
                 height
             )
 
-            fullBitmap.recycle()
+            if (croppedBitmap !== fullBitmap) {
+                fullBitmap.recycle()
+            }
 
             val oldBitmap = ScreenFrameStore.latestBitmap
-
             ScreenFrameStore.latestBitmap = croppedBitmap
             ScreenFrameStore.lastFrameTime =
                 System.currentTimeMillis()
 
-            if (oldBitmap != null && !oldBitmap.isRecycled) {
+            if (oldBitmap != null &&
+                oldBitmap !== croppedBitmap &&
+                !oldBitmap.isRecycled
+            ) {
                 oldBitmap.recycle()
             }
 
+            runOcr(croppedBitmap)
+
         } catch (e: Exception) {
-            // Ignore a damaged frame and wait for the next one.
+            // Wait for the next screen frame.
         } finally {
-            image?.close()
+            image.close()
+        }
+    }
+
+    private fun runOcr(bitmap: Bitmap) {
+        val now = System.currentTimeMillis()
+
+        if (now - lastOcrTime < 1000 ||
+            ScreenTextRecognizer.isProcessing
+        ) {
+            return
+        }
+
+        lastOcrTime = now
+
+        val ocrBitmap = try {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (e: Exception) {
+            null
+        } ?: return
+
+        try {
+            ScreenTextRecognizer.analyze(
+                ocrBitmap,
+                onSuccess = { text ->
+                    android.util.Log.d(
+                        "AB_BOT_OCR",
+                        text
+                    )
+                    if (!ocrBitmap.isRecycled) {
+                        ocrBitmap.recycle()
+                    }
+                },
+                onError = {
+                    if (!ocrBitmap.isRecycled) {
+                        ocrBitmap.recycle()
+                    }
+                }
+            )
+        } catch (e: Exception) {
+            if (!ocrBitmap.isRecycled) {
+                ocrBitmap.recycle()
+            }
         }
     }
 
@@ -230,32 +261,28 @@ class ScreenCaptureService : Service() {
             NotificationManager::class.java
         )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "AB BOT Screen Capture",
-                NotificationManager.IMPORTANCE_LOW
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "AB BOT Screen Capture",
+                    NotificationManager.IMPORTANCE_LOW
+                )
             )
-            manager.createNotificationChannel(channel)
         }
 
         val notification =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (Build.VERSION.SDK_INT >= 26) {
                 Notification.Builder(this, CHANNEL_ID)
-                    .setContentTitle("AB BOT")
-                    .setContentText("Screen capture is running")
-                    .setSmallIcon(android.R.drawable.ic_menu_view)
-                    .build()
             } else {
                 @Suppress("DEPRECATION")
                 Notification.Builder(this)
-                    .setContentTitle("AB BOT")
-                    .setContentText("Screen capture is running")
-                    .setSmallIcon(android.R.drawable.ic_menu_view)
-                    .build()
-            }
+            }.setContentTitle("AB BOT")
+                .setContentText("Screen analysis is running")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= 29) {
             startForeground(
                 NOTIFICATION_ID,
                 notification,
@@ -291,7 +318,6 @@ class ScreenCaptureService : Service() {
         mediaProjection = null
 
         releaseCaptureResources()
-
         projection?.stop()
 
         stopForeground(true)
