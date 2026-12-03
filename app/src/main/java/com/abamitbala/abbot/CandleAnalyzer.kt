@@ -31,6 +31,10 @@ object CandleAnalyzer {
             return emptyList()
         }
 
+        if (bitmap.width < 2 || bitmap.height < 2) {
+            return emptyList()
+        }
+
         val left = chartLeft.coerceIn(0, bitmap.width - 1)
         val right = chartRight.coerceIn(left + 1, bitmap.width)
         val top = chartTop.coerceIn(0, bitmap.height - 1)
@@ -39,6 +43,7 @@ object CandleAnalyzer {
         val activeColumns = mutableListOf<Int>()
 
         for (x in left until right) {
+
             var count = 0
 
             for (y in top until bottom) {
@@ -52,17 +57,23 @@ object CandleAnalyzer {
             }
         }
 
-        if (activeColumns.isEmpty()) return emptyList()
+        if (activeColumns.isEmpty()) {
+            return emptyList()
+        }
 
+        // পাশাপাশি সক্রিয় কলামগুলোকে গ্রুপ করা
         val groups = mutableListOf<Pair<Int, Int>>()
+
         var start = activeColumns.first()
         var previous = start
 
         for (x in activeColumns.drop(1)) {
+
             if (x > previous + 1) {
                 groups.add(start to previous)
                 start = x
             }
+
             previous = x
         }
 
@@ -73,17 +84,22 @@ object CandleAnalyzer {
         for ((startX, endX) in groups) {
 
             val rowCounts = IntArray(bottom - top)
+
             var minY = bottom
             var maxY = top
+
             var greenPixels = 0
             var redPixels = 0
 
             for (x in startX..endX) {
+
                 for (y in top until bottom) {
 
                     val color = bitmap.getPixel(x, y)
 
-                    if (!isCandleColor(color)) continue
+                    if (!isCandleColor(color)) {
+                        continue
+                    }
 
                     rowCounts[y - top]++
 
@@ -100,35 +116,82 @@ object CandleAnalyzer {
 
             if (minY >= maxY) continue
 
-            val width = endX - startX + 1
-            val bodyThreshold = max(1, ceil(width * 0.5).toInt())
+            val groupWidth = endX - startX + 1
+
+            val bodyThreshold =
+                max(1, ceil(groupWidth * 0.5).toInt())
 
             var bodyTop = -1
             var bodyBottom = -1
 
             for (index in rowCounts.indices) {
+
                 if (rowCounts[index] >= bodyThreshold) {
+
                     val y = top + index
 
-                    if (bodyTop == -1) bodyTop = y
+                    if (bodyTop == -1) {
+                        bodyTop = y
+                    }
+
                     bodyBottom = y
                 }
             }
 
-            if (bodyTop < 0 || bodyBottom <= bodyTop) continue
+            if (bodyTop < 0 || bodyBottom <= bodyTop) {
+                continue
+            }
 
             val bullish = greenPixels > redPixels
 
-            val high = calibration.priceAt(minY) ?: continue
-            val low = calibration.priceAt(maxY) ?: continue
+            // Wick-এর দুই প্রান্তের প্রকৃত দাম
+            val priceAtTop =
+                calibration.priceAt(minY) ?: continue
 
-            val openY = if (bullish) bodyBottom else bodyTop
-            val closeY = if (bullish) bodyTop else bodyBottom
+            val priceAtBottom =
+                calibration.priceAt(maxY) ?: continue
 
-            val open = calibration.priceAt(openY) ?: continue
-            val close = calibration.priceAt(closeY) ?: continue
+            val high = max(priceAtTop, priceAtBottom)
+            val low = min(priceAtTop, priceAtBottom)
 
-            if (high <= low) continue
+            // Body-এর দুই প্রান্তের দাম
+            val priceAtBodyTop =
+                calibration.priceAt(bodyTop) ?: continue
+
+            val priceAtBodyBottom =
+                calibration.priceAt(bodyBottom) ?: continue
+
+            val bodyHigh = max(
+                priceAtBodyTop,
+                priceAtBodyBottom
+            )
+
+            val bodyLow = min(
+                priceAtBodyTop,
+                priceAtBodyBottom
+            )
+
+            // Bullish: Open নিচে, Close উপরে
+            // Bearish: Open উপরে, Close নিচে
+            val open = if (bullish) {
+                bodyLow
+            } else {
+                bodyHigh
+            }
+
+            val close = if (bullish) {
+                bodyHigh
+            } else {
+                bodyLow
+            }
+
+            if (!high.isFinite() || !low.isFinite()) {
+                continue
+            }
+
+            if (high <= low || low <= 0.0) {
+                continue
+            }
 
             if (open !in low..high || close !in low..high) {
                 continue
@@ -146,10 +209,11 @@ object CandleAnalyzer {
             )
         }
 
-        return candles
+        return candles.sortedBy { it.centerX }
     }
 
     private fun isCandleColor(color: Int): Boolean {
+
         val red = Color.red(color)
         val green = Color.green(color)
         val blue = Color.blue(color)
@@ -168,6 +232,7 @@ object CandleAnalyzer {
     }
 
     private fun isBullishColor(color: Int): Boolean {
+
         val red = Color.red(color)
         val green = Color.green(color)
         val blue = Color.blue(color)
