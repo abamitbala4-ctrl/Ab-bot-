@@ -209,9 +209,9 @@ class OverlayWindow : Service() {
 
         signalView.setTextColor(
             when (result.signal) {
-                BUY -> 0xFF69F0AE.toInt()
-                SELL -> 0xFFFF5252.toInt()
-                WAIT -> 0xFFFFD54F.toInt()
+    TradeSignal.BUY ->
+    TradeSignal.SELL ->
+    TradeSignal.WAIT ->
             }
         )
 
