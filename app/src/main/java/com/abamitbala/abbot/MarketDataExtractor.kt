@@ -26,11 +26,10 @@ object MarketDataExtractor {
         RegexOption.IGNORE_CASE
     )
 
-    private val invalidCodes = setOf(
-        "PAY", "OUT", "WIN", "PRO", "BUY", "SEL",
-        "PUT", "CALL", "OTC", "USD"
-    )
-
+private val invalidCodes = setOf(
+    "PAY", "OUT", "WIN", "PRO", "BUY", "SEL",
+    "PUT", "CALL", "OTC"
+)
     fun extract(text: String): MarketData {
 
         val cleanText = text
