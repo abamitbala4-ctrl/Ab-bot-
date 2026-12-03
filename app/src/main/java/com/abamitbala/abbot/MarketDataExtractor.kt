@@ -10,22 +10,25 @@ data class MarketData(
 
 object MarketDataExtractor {
 
-    private val pricePattern = Regex(
-        """(?<![A-Za-z])\d{1,6}(?:[.,]\d{1,8})?(?![A-Za-z])"""
-    )
-
     private val timePattern = Regex(
         """\b\d{1,2}:\d{2}(?::\d{2})?\b"""
     )
 
-    private val knownMarkets = listOf(
-        "EUR/USD", "GBP/USD", "USD/JPY",
-        "AUD/USD", "USD/CAD", "USD/CHF",
-        "NZD/USD", "EUR/GBP", "EUR/JPY",
-        "GBP/JPY", "BTC/USD", "ETH/USD",
-        "EURUSD", "GBPUSD", "USDJPY",
-        "AUDUSD", "USDCAD", "USDCHF",
-        "NZDUSD", "BTCUSD", "ETHUSD"
+    // কেবল স্পষ্ট Price বা Rate লেবেলের পাশের সংখ্যা গ্রহণ করবে
+    private val labelledPricePattern = Regex(
+        """\b(?:PRICE|RATE|CURRENT\s*PRICE)\s*[:=]?\s*(\d{1,6}(?:[.,]\d{1,8})?)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    // যেমন USD/EGP, EUR/USD, USDJPY
+    private val marketPattern = Regex(
+        """(?<![A-Z])([A-Z]{3})\s*/?\s*([A-Z]{3})(?:\s+OTC)?(?![A-Z])""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val invalidCodes = setOf(
+        "PAY", "OUT", "WIN", "PRO", "BUY", "SEL",
+        "PUT", "CALL", "OTC", "USD"
     )
 
     fun extract(text: String): MarketData {
@@ -35,66 +38,41 @@ object MarketDataExtractor {
             .replace(Regex("""\s+"""), " ")
             .trim()
 
-        val market = findMarket(cleanText)
-        val price = findPrice(cleanText)
-        val time = timePattern.find(cleanText)?.value
-
         return MarketData(
-            marketName = market,
-            price = price,
-            timeText = time,
+            marketName = findMarket(cleanText),
+            price = findPrice(cleanText),
+            timeText = timePattern.find(cleanText)?.value,
             detectedText = cleanText
         )
     }
 
     private fun findMarket(text: String): String {
 
-        val upperText = text.uppercase()
+        val matches = marketPattern.findAll(text)
 
-        for (market in knownMarkets) {
-            if (upperText.contains(market)) {
-                return normalizeMarket(market)
+        for (match in matches) {
+
+            val first = match.groupValues[1].uppercase()
+            val second = match.groupValues[2].uppercase()
+
+            if (first in invalidCodes || second in invalidCodes) {
+                continue
             }
+
+            return "$first/$second"
         }
 
-        val customPattern = Regex(
-            """\b[A-Z]{3}\s*/?\s*[A-Z]{3}\b""",
-            RegexOption.IGNORE_CASE
-        )
-
-        val match = customPattern.find(text)
-
-        return match?.value
-            ?.uppercase()
-            ?.replace(Regex("""\s+"""), "")
-            ?.let {
-                if (it.contains("/")) it
-                else it.substring(0, 3) + "/" + it.substring(3)
-            }
-            ?: "UNKNOWN"
-    }
-
-    private fun normalizeMarket(value: String): String {
-        val clean = value.replace("/", "")
-
-        return if (clean.length == 6) {
-            clean.substring(0, 3) + "/" + clean.substring(3)
-        } else {
-            value
-        }
+        return "UNKNOWN"
     }
 
     private fun findPrice(text: String): Double? {
 
-        val matches = pricePattern.findAll(text)
-            .mapNotNull { match ->
-                match.value
-                    .replace(",", ".")
-                    .toDoubleOrNull()
-            }
-            .filter { it > 0.0 }
-            .toList()
+        val match = labelledPricePattern.find(text)
+            ?: return null
 
-        return matches.lastOrNull()
+        return match.groupValues[1]
+            .replace(",", ".")
+            .toDoubleOrNull()
+            ?.takeIf { it > 0.0 }
     }
 }
