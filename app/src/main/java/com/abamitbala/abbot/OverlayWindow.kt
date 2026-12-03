@@ -208,11 +208,12 @@ class OverlayWindow : Service() {
         signalView.text = result.signal.name
 
         signalView.setTextColor(
-            when (result.signal) {
-    TradeSignal.BUY ->
-    TradeSignal.SELL ->
-    TradeSignal.WAIT ->
-            }
+            signalView.setTextColor(
+    when (result.signal) {
+        TradeSignal.BUY -> android.graphics.Color.GREEN
+        TradeSignal.SELL -> android.graphics.Color.RED
+        TradeSignal.WAIT -> android.graphics.Color.GRAY
+    }
         )
 
         marketView.text = "Market: ${result.market}"
