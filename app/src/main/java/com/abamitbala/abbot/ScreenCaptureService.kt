@@ -20,6 +20,49 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 
+object ScreenFrameStore {
+
+    private var storedBitmap: Bitmap? = null
+
+    @Volatile
+    var lastFrameTime: Long = 0L
+        private set
+
+    @Synchronized
+    fun update(bitmap: Bitmap) {
+        val oldBitmap = storedBitmap
+        storedBitmap = bitmap
+        lastFrameTime = System.currentTimeMillis()
+
+        if (oldBitmap != null && !oldBitmap.isRecycled) {
+            oldBitmap.recycle()
+        }
+    }
+
+    @Synchronized
+    fun getCopy(): Bitmap? {
+        val bitmap = storedBitmap ?: return null
+
+        if (bitmap.isRecycled) return null
+
+        return try {
+            bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        storedBitmap?.let {
+            if (!it.isRecycled) it.recycle()
+        }
+
+        storedBitmap = null
+        lastFrameTime = 0L
+    }
+}
+
 class ScreenCaptureService : Service() {
 
     companion object {
@@ -85,6 +128,11 @@ class ScreenCaptureService : Service() {
                 try {
                     startScreenCapture(resultCode, resultData)
                 } catch (e: Exception) {
+                    android.util.Log.e(
+                        "AB_BOT",
+                        "Capture start failed",
+                        e
+                    )
                     stopCapture()
                 }
             }
@@ -111,7 +159,6 @@ class ScreenCaptureService : Service() {
 
         projection.registerCallback(
             object : MediaProjection.Callback() {
-
                 override fun onStop() {
                     mediaProjection = null
                     releaseCaptureResources()
@@ -123,7 +170,6 @@ class ScreenCaptureService : Service() {
         )
 
         val metrics = resources.displayMetrics
-
         val width = metrics.widthPixels
         val height = metrics.heightPixels
         val density = metrics.densityDpi
@@ -211,24 +257,30 @@ class ScreenCaptureService : Service() {
             fullBitmap.recycle()
             fullBitmap = null
 
-            // স্ক্রিনের ছবি সরাসরি বিশ্লেষণ ইঞ্জিনে পাঠানো হচ্ছে।
-            AnalysisController.analyze(croppedBitmap)
+            // শুধু সর্বশেষ স্ক্রিন ছবি সংরক্ষণ করবে।
+            // এখানে কোনো স্বয়ংক্রিয় বিশ্লেষণ হবে না।
+            ScreenFrameStore.update(croppedBitmap)
+            croppedBitmap = null
 
         } catch (e: Exception) {
 
             android.util.Log.e(
                 "AB_BOT",
-                "Screen frame processing failed",
+                "Frame storage failed",
                 e
             )
 
         } finally {
 
-            if (croppedBitmap != null && !croppedBitmap.isRecycled) {
+            if (croppedBitmap != null &&
+                !croppedBitmap.isRecycled
+            ) {
                 croppedBitmap.recycle()
             }
 
-            if (fullBitmap != null && !fullBitmap.isRecycled) {
+            if (fullBitmap != null &&
+                !fullBitmap.isRecycled
+            ) {
                 fullBitmap.recycle()
             }
 
@@ -258,7 +310,7 @@ class ScreenCaptureService : Service() {
 
                 Notification.Builder(this, CHANNEL_ID)
                     .setContentTitle("AB BOT")
-                    .setContentText("Screen analysis is active")
+                    .setContentText("Screen capture is active")
                     .setSmallIcon(android.R.drawable.ic_menu_view)
                     .build()
 
@@ -267,7 +319,7 @@ class ScreenCaptureService : Service() {
                 @Suppress("DEPRECATION")
                 Notification.Builder(this)
                     .setContentTitle("AB BOT")
-                    .setContentText("Screen analysis is active")
+                    .setContentText("Screen capture is active")
                     .setSmallIcon(android.R.drawable.ic_menu_view)
                     .build()
             }
@@ -301,6 +353,8 @@ class ScreenCaptureService : Service() {
         handlerThread?.quitSafely()
         handlerThread = null
         captureHandler = null
+
+        ScreenFrameStore.clear()
     }
 
     private fun stopCapture() {
