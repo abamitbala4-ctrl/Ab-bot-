@@ -4,6 +4,7 @@ package com.abamitbala.abbot
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 
 data class AnalysisSnapshot(
     val market: String,
@@ -38,6 +39,15 @@ object AnalysisController {
 
         isAnalyzing = true
 
+        if (ScreenTextRecognizer.isProcessing) {
+            publishWait(
+                "আগের OCR বিশ্লেষণ এখনো চলছে",
+                "",
+                onComplete
+            )
+            return
+        }
+
         val safeBitmap = try {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } catch (e: Exception) {
@@ -45,126 +55,202 @@ object AnalysisController {
         }
 
         if (safeBitmap == null) {
-            isAnalyzing = false
+            publishWait(
+                "স্ক্রিন ছবি প্রস্তুত করা যায়নি",
+                "",
+                onComplete
+            )
             return
         }
 
-        ScreenTextRecognizer.analyze(
-            safeBitmap,
+        try {
 
-            onSuccess = { text ->
+            ScreenTextRecognizer.analyze(
+                safeBitmap,
 
-                try {
+                onSuccess = { text ->
 
-                    val marketData =
-                        MarketDataExtractor.extract(text)
+                    try {
 
-                    val chartTop =
-                        (safeBitmap.height * 0.11).toInt()
+                        val marketData =
+                            MarketDataExtractor.extract(text)
 
-                    val chartBottom =
-                        (safeBitmap.height * 0.73).toInt()
+                        val chartTop =
+                            (safeBitmap.height * 0.11).toInt()
 
-                    val chartRight =
-                        (safeBitmap.width * 0.88).toInt()
+                        val chartBottom =
+                            (safeBitmap.height * 0.73).toInt()
 
-                    val calibration =
-                        PriceScaleCalibrator.calibrate(
-                            bitmap = safeBitmap,
-                            blocks = ScreenTextRecognizer.latestBlocks,
-                            chartTop = chartTop,
-                            chartBottom = chartBottom
-                        )
+                        val chartRight =
+                            (safeBitmap.width * 0.88).toInt()
 
-                    val candles = if (calibration != null) {
+                        val calibration =
+                            PriceScaleCalibrator.calibrate(
+                                bitmap = safeBitmap,
+                                blocks = ScreenTextRecognizer.latestBlocks,
+                                chartTop = chartTop,
+                                chartBottom = chartBottom
+                            )
 
-                        CandleAnalyzer.analyze(
-                            bitmap = safeBitmap,
-                            chartLeft = 0,
-                            chartTop = chartTop,
-                            chartRight = chartRight,
-                            chartBottom = chartBottom,
-                            calibration = calibration
-                        )
+                        val candles = if (calibration != null) {
 
-                    } else {
-                        emptyList()
-                    }
+                            CandleAnalyzer.analyze(
+                                bitmap = safeBitmap,
+                                chartLeft = 0,
+                                chartTop = chartTop,
+                                chartRight = chartRight,
+                                chartBottom = chartBottom,
+                                calibration = calibration
+                            )
 
-                    val signalResult =
-                        SignalEngine.analyze(candles)
-
-                    val finalReason = if (calibration == null) {
-                        "প্রাইস স্কেল পাওয়া যায়নি, বিশ্লেষণ অসম্পূর্ণ"
-                    } else if (candles.size < 30) {
-                        "পর্যাপ্ত নির্ভরযোগ্য ক্যান্ডেল পাওয়া যায়নি"
-                    } else {
-                        signalResult.reason
-                    }
-
-                    val finalSignal = if (
-                        calibration == null || candles.size < 30
-                    ) {
-                        TradeSignal.WAIT
-                    } else {
-                        signalResult.signal
-                    }
-
-                    val snapshot = AnalysisSnapshot(
-                        market = marketData.marketName,
-                        price = marketData.price,
-                        time = marketData.timeText,
-                        signal = finalSignal,
-                        confidence = if (finalSignal == TradeSignal.WAIT) {
-                            0
                         } else {
-                            signalResult.confidence
-                        },
-                        reason = finalReason,
-                        detectedText = text,
-                        candleCount = candles.size,
-                        updatedAt = System.currentTimeMillis()
-                    )
+                            emptyList()
+                        }
 
-                    latestResult = snapshot
+                        val signalResult =
+                            SignalEngine.analyze(candles)
 
-                    mainHandler.post {
-                        onComplete(snapshot)
+                        val finalReason = when {
+                            marketData.marketName == "UNKNOWN" ->
+                                "মার্কেট শনাক্ত করা যায়নি"
+
+                            calibration == null ->
+                                "প্রাইস স্কেল পাওয়া যায়নি"
+
+                            candles.size < 30 ->
+                                "পর্যাপ্ত ক্যান্ডেল পাওয়া যায়নি"
+
+                            else ->
+                                signalResult.reason
+                        }
+
+                        val finalSignal = if (
+                            marketData.marketName == "UNKNOWN" ||
+                            calibration == null ||
+                            candles.size < 30
+                        ) {
+                            TradeSignal.WAIT
+                        } else {
+                            signalResult.signal
+                        }
+
+                        val snapshot = AnalysisSnapshot(
+                            market = marketData.marketName,
+                            price = marketData.price,
+                            time = marketData.timeText,
+                            signal = finalSignal,
+                            confidence = if (
+                                finalSignal == TradeSignal.WAIT
+                            ) {
+                                0
+                            } else {
+                                signalResult.confidence
+                            },
+                            reason = finalReason,
+                            detectedText = text,
+                            candleCount = candles.size,
+                            updatedAt = System.currentTimeMillis()
+                        )
+
+                        latestResult = snapshot
+
+                        finishAnalysis(safeBitmap) {
+                            onComplete(snapshot)
+                        }
+
+                    } catch (e: Exception) {
+
+                        Log.e(
+                            "AB_BOT",
+                            "Analysis failed",
+                            e
+                        )
+
+                        publishWait(
+                            "বিশ্লেষণে সমস্যা হয়েছে",
+                            text,
+                            onComplete,
+                            safeBitmap
+                        )
                     }
+                },
 
-                } catch (e: Exception) {
+                onError = { error ->
 
-                    android.util.Log.e(
+                    Log.e(
                         "AB_BOT",
-                        "Analysis failed",
-                        e
+                        "OCR failed",
+                        error
                     )
 
-                } finally {
-
-                    if (!safeBitmap.isRecycled) {
-                        safeBitmap.recycle()
-                    }
-
-                    isAnalyzing = false
+                    publishWait(
+                        "স্ক্রিনের লেখা পড়া যায়নি",
+                        "",
+                        onComplete,
+                        safeBitmap
+                    )
                 }
-            },
+            )
 
-            onError = { error ->
+        } catch (e: Exception) {
 
-                android.util.Log.e(
-                    "AB_BOT",
-                    "OCR failed",
-                    error
-                )
+            Log.e(
+                "AB_BOT",
+                "Analysis start failed",
+                e
+            )
 
-                if (!safeBitmap.isRecycled) {
-                    safeBitmap.recycle()
-                }
+            publishWait(
+                "বিশ্লেষণ শুরু করা যায়নি",
+                "",
+                onComplete,
+                safeBitmap
+            )
+        }
+    }
 
-                isAnalyzing = false
-            }
+    private fun publishWait(
+        message: String,
+        detectedText: String,
+        onComplete: (AnalysisSnapshot) -> Unit,
+        bitmap: Bitmap? = null
+    ) {
+
+        val snapshot = AnalysisSnapshot(
+            market = "UNKNOWN",
+            price = null,
+            time = null,
+            signal = TradeSignal.WAIT,
+            confidence = 0,
+            reason = message,
+            detectedText = detectedText,
+            candleCount = 0,
+            updatedAt = System.currentTimeMillis()
         )
+
+        latestResult = snapshot
+
+        finishAnalysis(bitmap) {
+            onComplete(snapshot)
+        }
+    }
+
+    private fun finishAnalysis(
+        bitmap: Bitmap?,
+        callback: () -> Unit
+    ) {
+
+        bitmap?.let {
+            if (!it.isRecycled) {
+                it.recycle()
+            }
+        }
+
+        isAnalyzing = false
+
+        mainHandler.post {
+            callback()
+        }
     }
 
     fun reset() {
