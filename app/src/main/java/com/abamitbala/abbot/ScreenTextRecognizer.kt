@@ -3,6 +3,7 @@ package com.abamitbala.abbot
 
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -30,46 +31,82 @@ object ScreenTextRecognizer {
 
     @Volatile
     var isProcessing: Boolean = false
+        private set
 
+    @Synchronized
     fun analyze(
         bitmap: Bitmap,
         onSuccess: (String) -> Unit,
         onError: (Exception) -> Unit
     ) {
-        if (isProcessing || bitmap.isRecycled) return
+
+        if (bitmap.isRecycled) {
+            onError(IllegalStateException("Bitmap is recycled"))
+            return
+        }
+
+        if (isProcessing) {
+            onError(IllegalStateException("OCR already running"))
+            return
+        }
 
         isProcessing = true
 
-        val image = InputImage.fromBitmap(bitmap, 0)
+        try {
 
-        recognizer.process(image)
-            .addOnSuccessListener { result: Text ->
+            val image = InputImage.fromBitmap(bitmap, 0)
 
-                latestText = result.text
+            recognizer.process(image)
+                .addOnSuccessListener { result: Text ->
 
-                latestBlocks = result.textBlocks.mapNotNull { block ->
-                    val bounds: Rect = block.boundingBox ?: return@mapNotNull null
+                    try {
 
-                    DetectedTextBlock(
-                        text = block.text,
-                        left = bounds.left,
-                        top = bounds.top,
-                        right = bounds.right,
-                        bottom = bounds.bottom
-                    )
+                        latestText = result.text
+
+                        latestBlocks = result.textBlocks.mapNotNull { block ->
+
+                            val bounds: Rect =
+                                block.boundingBox ?: return@mapNotNull null
+
+                            DetectedTextBlock(
+                                text = block.text,
+                                left = bounds.left,
+                                top = bounds.top,
+                                right = bounds.right,
+                                bottom = bounds.bottom
+                            )
+                        }
+
+                        onSuccess(result.text)
+
+                    } catch (e: Exception) {
+
+                        Log.e("AB_BOT_OCR", "OCR result error", e)
+                        onError(e)
+
+                    } finally {
+                        isProcessing = false
+                    }
+                }
+                .addOnFailureListener { error ->
+
+                    isProcessing = false
+                    Log.e("AB_BOT_OCR", "OCR failed", error)
+                    onError(error)
                 }
 
-                onSuccess(result.text)
-                isProcessing = false
-            }
-            .addOnFailureListener { error ->
-                isProcessing = false
-                onError(error)
-            }
+        } catch (e: Exception) {
+
+            isProcessing = false
+            Log.e("AB_BOT_OCR", "OCR start failed", e)
+            onError(e)
+        }
     }
 
     fun close() {
         recognizer.close()
+        latestText = ""
+        latestBlocks = emptyList()
         isProcessing = false
     }
 }
