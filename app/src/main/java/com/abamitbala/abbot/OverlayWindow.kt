@@ -10,6 +10,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
@@ -22,6 +23,7 @@ class OverlayWindow : Service() {
 
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
+
     private lateinit var signalView: TextView
     private lateinit var marketView: TextView
     private lateinit var priceView: TextView
@@ -76,7 +78,7 @@ class OverlayWindow : Service() {
         priceView = createTextView("Price: --", 14f)
         confidenceView = createTextView("Confidence: --", 14f)
         timeView = createTextView("Updated: --", 12f)
-        reasonView = createTextView("বিশ্লেষণের অপেক্ষায়", 12f)
+        reasonView = createTextView("ANALYZE চাপ দিয়ে পরীক্ষা করো", 12f)
 
         analyzeButton = Button(this).apply {
             text = "ANALYZE"
@@ -109,42 +111,45 @@ class OverlayWindow : Service() {
             y = 180
         }
 
-        header.setOnTouchListener(
-            object : android.view.View.OnTouchListener {
-                var startX = 0
-                var startY = 0
-                var downX = 0f
-                var downY = 0f
+        header.setOnTouchListener(object : View.OnTouchListener {
 
-                override fun onTouch(
-                    view: android.view.View,
-                    event: MotionEvent
-                ): Boolean {
-                    when (event.action) {
-                        MotionEvent.ACTION_DOWN -> {
-                            startX = params.x
-                            startY = params.y
-                            downX = event.rawX
-                            downY = event.rawY
-                            return true
-                        }
+            var startX = 0
+            var startY = 0
+            var downX = 0f
+            var downY = 0f
 
-                        MotionEvent.ACTION_MOVE -> {
-                            params.x = startX +
-                                (event.rawX - downX).toInt()
-                            params.y = startY +
-                                (event.rawY - downY).toInt()
+            override fun onTouch(
+                view: View,
+                event: MotionEvent
+            ): Boolean {
 
-                            wm.updateViewLayout(container, params)
-                            return true
-                        }
+                when (event.action) {
 
-                        MotionEvent.ACTION_UP -> return true
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = params.x
+                        startY = params.y
+                        downX = event.rawX
+                        downY = event.rawY
+                        return true
                     }
-                    return false
+
+                    MotionEvent.ACTION_MOVE -> {
+                        params.x =
+                            startX + (event.rawX - downX).toInt()
+
+                        params.y =
+                            startY + (event.rawY - downY).toInt()
+
+                        wm.updateViewLayout(container, params)
+                        return true
+                    }
+
+                    MotionEvent.ACTION_UP -> return true
                 }
+
+                return false
             }
-        )
+        })
 
         wm.addView(container, params)
         panel = container
@@ -154,7 +159,7 @@ class OverlayWindow : Service() {
 
     private fun startManualAnalysis() {
 
-        val bitmap = ScreenFrameStore.latestBitmap
+        val bitmap = ScreenFrameStore.getCopy()
 
         if (bitmap == null || bitmap.isRecycled) {
             reasonView.text = "স্ক্রিন ক্যাপচার চালু নেই"
@@ -162,6 +167,7 @@ class OverlayWindow : Service() {
         }
 
         if (AnalysisController.isAnalyzing) {
+            bitmap.recycle()
             reasonView.text = "বিশ্লেষণ চলছে..."
             return
         }
@@ -176,18 +182,16 @@ class OverlayWindow : Service() {
             updatePanel()
         }
 
-        handler.postDelayed({
-            if (AnalysisController.isAnalyzing) {
-                analyzeButton.isEnabled = true
-                analyzeButton.text = "ANALYZE"
-            }
-        }, 3000)
+        if (!bitmap.isRecycled) {
+            bitmap.recycle()
+        }
     }
 
     private fun createTextView(
         value: String,
         size: Float
     ): TextView {
+
         return TextView(this).apply {
             text = value
             textSize = size
@@ -198,23 +202,23 @@ class OverlayWindow : Service() {
     }
 
     private fun updatePanel() {
+
         val result = AnalysisController.latestResult ?: return
 
         signalView.text = result.signal.name
 
         signalView.setTextColor(
             when (result.signal) {
-                TradeSignal.BUY -> 0xFF69F0AE.toInt()
-                TradeSignal.SELL -> 0xFFFF5252.toInt()
-                TradeSignal.WAIT -> 0xFFFFD54F.toInt()
+                BUY -> 0xFF69F0AE.toInt()
+                SELL -> 0xFFFF5252.toInt()
+                WAIT -> 0xFFFFD54F.toInt()
             }
         )
 
         marketView.text = "Market: ${result.market}"
 
-        priceView.text = result.price?.let {
-            "Price: $it"
-        } ?: "Price: --"
+        priceView.text =
+            result.price?.let { "Price: $it" } ?: "Price: --"
 
         confidenceView.text =
             "Confidence: ${result.confidence}%"
