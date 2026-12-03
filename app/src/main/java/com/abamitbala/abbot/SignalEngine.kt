@@ -1,6 +1,7 @@
 
 package com.abamitbala.abbot
 
+import kotlin.math.abs
 import kotlin.math.max
 
 enum class TradeSignal {
@@ -25,11 +26,32 @@ object SignalEngine {
             return waitResult("কমপক্ষে ৫০টি ক্যান্ডেল প্রয়োজন")
         }
 
-        val closes = candles.map { it.close }
+        // OHLC ডেটা যাচাই
+        for (candle in candles) {
 
-        if (closes.any { !it.isFinite() || it <= 0.0 }) {
-            return waitResult("ক্যান্ডেলের দাম যাচাই করা যায়নি")
+            val values = listOf(
+                candle.open,
+                candle.high,
+                candle.low,
+                candle.close
+            )
+
+            if (values.any { !it.isFinite() || it <= 0.0 }) {
+                return waitResult("ক্যান্ডেলের দাম অবৈধ")
+            }
+
+            if (
+                candle.high < candle.low ||
+                candle.high < candle.open ||
+                candle.high < candle.close ||
+                candle.low > candle.open ||
+                candle.low > candle.close
+            ) {
+                return waitResult("OHLC ডেটা অসামঞ্জস্যপূর্ণ")
+            }
         }
+
+        val closes = candles.map { it.close }
 
         val ema9Series = emaSeries(closes, 9)
         val ema20Series = emaSeries(closes, 20)
@@ -38,6 +60,9 @@ object SignalEngine {
         val ema9 = ema9Series.last()
         val ema20 = ema20Series.last()
         val ema50 = ema50Series.last()
+
+        val previousEma9 = ema9Series[ema9Series.lastIndex - 1]
+        val previousEma20 = ema20Series[ema20Series.lastIndex - 1]
 
         val rsi = calculateRsi(closes, 14)
 
@@ -49,49 +74,79 @@ object SignalEngine {
         }
 
         val signalLine = emaSeries(macdLine, 9)
-        val histogram = macdLine.last() - signalLine.last()
+
+        val histogram =
+            macdLine.last() - signalLine.last()
+
+        if (
+            !ema9.isFinite() ||
+            !ema20.isFinite() ||
+            !ema50.isFinite() ||
+            !rsi.isFinite() ||
+            !histogram.isFinite()
+        ) {
+            return waitResult("ইন্ডিকেটর গণনা করা যায়নি")
+        }
 
         var buyScore = 0
         var sellScore = 0
 
+        // EMA trend
         if (ema9 > ema20) buyScore += 2
         if (ema9 < ema20) sellScore += 2
 
-        if (ema20 > ema50) buyScore++
-        if (ema20 < ema50) sellScore++
+        if (ema20 > ema50) buyScore += 2
+        if (ema20 < ema50) sellScore += 2
 
+        // EMA direction
+        if (ema9 > previousEma9) buyScore++
+        if (ema9 < previousEma9) sellScore++
+
+        if (ema20 > previousEma20) buyScore++
+        if (ema20 < previousEma20) sellScore++
+
+        // RSI confirmation
         if (rsi in 52.0..68.0) buyScore++
         if (rsi in 32.0..48.0) sellScore++
 
+        // MACD confirmation
         if (histogram > 0.0) buyScore++
         if (histogram < 0.0) sellScore++
 
-        val strongestScore = max(buyScore, sellScore)
+        // Extreme RSI: avoid chasing overbought/oversold moves
+        if (rsi >= 75.0) buyScore = 0
+        if (rsi <= 25.0) sellScore = 0
 
-        val confidence = (strongestScore * 20)
+        val strongestScore = max(buyScore, sellScore)
+        val scoreDifference = abs(buyScore - sellScore)
+
+        val confidence = (strongestScore * 10)
             .coerceIn(0, 100)
 
         val signal = when {
-            buyScore >= 4 &&
-                    buyScore - sellScore >= 2 ->
+
+            buyScore >= 6 &&
+                    scoreDifference >= 3 ->
                 TradeSignal.BUY
 
-            sellScore >= 4 &&
-                    sellScore - buyScore >= 2 ->
+            sellScore >= 6 &&
+                    scoreDifference >= 3 ->
                 TradeSignal.SELL
 
-            else -> TradeSignal.WAIT
+            else ->
+                TradeSignal.WAIT
         }
 
         val reason = when (signal) {
+
             TradeSignal.BUY ->
-                "Bullish EMA, RSI and MACD confirmation"
+                "Bullish trend: EMA, RSI and MACD confirmation"
 
             TradeSignal.SELL ->
-                "Bearish EMA, RSI and MACD confirmation"
+                "Bearish trend: EMA, RSI and MACD confirmation"
 
             TradeSignal.WAIT ->
-                "দিক নিশ্চিত করার মতো পর্যাপ্ত মিল নেই"
+                "পর্যাপ্ত দিকনির্দেশক মিল পাওয়া যায়নি"
         }
 
         return SignalResult(
@@ -117,7 +172,10 @@ object SignalEngine {
         result.add(current)
 
         for (value in values.drop(1)) {
-            current = (value - current) * multiplier + current
+
+            current =
+                (value - current) * multiplier + current
+
             result.add(current)
         }
 
@@ -135,9 +193,10 @@ object SignalEngine {
         var losses = 0.0
 
         for (i in 1..period) {
+
             val change = values[i] - values[i - 1]
 
-            if (change > 0) {
+            if (change > 0.0) {
                 gains += change
             } else {
                 losses += -change
@@ -148,6 +207,7 @@ object SignalEngine {
         var averageLoss = losses / period
 
         for (i in period + 1 until values.size) {
+
             val change = values[i] - values[i - 1]
 
             averageGain =
@@ -169,6 +229,7 @@ object SignalEngine {
     }
 
     private fun waitResult(reason: String): SignalResult {
+
         return SignalResult(
             signal = TradeSignal.WAIT,
             confidence = 0,
