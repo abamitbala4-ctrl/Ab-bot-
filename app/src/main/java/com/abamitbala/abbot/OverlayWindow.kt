@@ -11,6 +11,7 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.text.SimpleDateFormat
@@ -21,13 +22,13 @@ class OverlayWindow : Service() {
 
     private lateinit var wm: WindowManager
     private var panel: LinearLayout? = null
-
     private lateinit var signalView: TextView
     private lateinit var marketView: TextView
     private lateinit var priceView: TextView
     private lateinit var confidenceView: TextView
     private lateinit var timeView: TextView
     private lateinit var reasonView: TextView
+    private lateinit var analyzeButton: Button
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -52,28 +53,49 @@ class OverlayWindow : Service() {
             setBackgroundColor(0xEE263238.toInt())
         }
 
-        val header = TextView(this).apply {
-            text = "AB BOT                 ×"
-            textSize = 17f
-            setTextColor(Color.WHITE)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(8, 8, 8, 8)
         }
 
-        signalView = createTextView("WAIT", 24f)
+        val header = createTextView("AB BOT", 18f)
+        val close = createTextView("×", 22f)
+
+        headerRow.addView(
+            header,
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        headerRow.addView(close)
+
+        close.setOnClickListener {
+            stopSelf()
+        }
+
+        signalView = createTextView("WAIT", 25f)
         marketView = createTextView("Market: UNKNOWN", 14f)
         priceView = createTextView("Price: --", 14f)
         confidenceView = createTextView("Confidence: --", 14f)
         timeView = createTextView("Updated: --", 12f)
-        reasonView = createTextView("Waiting for analysis", 12f)
+        reasonView = createTextView("বিশ্লেষণের অপেক্ষায়", 12f)
 
-        container.addView(header)
+        analyzeButton = Button(this).apply {
+            text = "ANALYZE"
+            textSize = 16f
+            isAllCaps = true
+        }
+
+        analyzeButton.setOnClickListener {
+            startManualAnalysis()
+        }
+
+        container.addView(headerRow)
         container.addView(signalView)
         container.addView(marketView)
         container.addView(priceView)
         container.addView(confidenceView)
         container.addView(timeView)
         container.addView(reasonView)
+        container.addView(analyzeButton)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -87,13 +109,8 @@ class OverlayWindow : Service() {
             y = 180
         }
 
-        header.setOnClickListener {
-            stopSelf()
-        }
-
-        container.setOnTouchListener(
+        header.setOnTouchListener(
             object : android.view.View.OnTouchListener {
-
                 var startX = 0
                 var startY = 0
                 var downX = 0f
@@ -103,7 +120,6 @@ class OverlayWindow : Service() {
                     view: android.view.View,
                     event: MotionEvent
                 ): Boolean {
-
                     when (event.action) {
                         MotionEvent.ACTION_DOWN -> {
                             startX = params.x
@@ -116,19 +132,15 @@ class OverlayWindow : Service() {
                         MotionEvent.ACTION_MOVE -> {
                             params.x = startX +
                                 (event.rawX - downX).toInt()
-
                             params.y = startY +
                                 (event.rawY - downY).toInt()
 
-                            wm.updateViewLayout(view, params)
+                            wm.updateViewLayout(container, params)
                             return true
                         }
 
-                        MotionEvent.ACTION_UP -> {
-                            return true
-                        }
+                        MotionEvent.ACTION_UP -> return true
                     }
-
                     return false
                 }
             }
@@ -138,6 +150,38 @@ class OverlayWindow : Service() {
         panel = container
 
         handler.post(updateTask)
+    }
+
+    private fun startManualAnalysis() {
+
+        val bitmap = ScreenFrameStore.latestBitmap
+
+        if (bitmap == null || bitmap.isRecycled) {
+            reasonView.text = "স্ক্রিন ক্যাপচার চালু নেই"
+            return
+        }
+
+        if (AnalysisController.isAnalyzing) {
+            reasonView.text = "বিশ্লেষণ চলছে..."
+            return
+        }
+
+        analyzeButton.isEnabled = false
+        analyzeButton.text = "ANALYZING..."
+        reasonView.text = "চার্ট বিশ্লেষণ করা হচ্ছে..."
+
+        AnalysisController.analyze(bitmap) {
+            analyzeButton.isEnabled = true
+            analyzeButton.text = "ANALYZE"
+            updatePanel()
+        }
+
+        handler.postDelayed({
+            if (AnalysisController.isAnalyzing) {
+                analyzeButton.isEnabled = true
+                analyzeButton.text = "ANALYZE"
+            }
+        }, 3000)
     }
 
     private fun createTextView(
@@ -154,18 +198,7 @@ class OverlayWindow : Service() {
     }
 
     private fun updatePanel() {
-        val result = AnalysisController.latestResult
-
-        if (result == null) {
-            signalView.text = "WAIT"
-            marketView.text = "Market: UNKNOWN"
-            priceView.text = "Price: --"
-            confidenceView.text = "Confidence: --"
-            timeView.text = "Updated: --"
-            reasonView.text = "Waiting for analysis"
-            signalView.setTextColor(0xFFFFD54F.toInt())
-            return
-        }
+        val result = AnalysisController.latestResult ?: return
 
         signalView.text = result.signal.name
 
@@ -186,13 +219,14 @@ class OverlayWindow : Service() {
         confidenceView.text =
             "Confidence: ${result.confidence}%"
 
-        val time = SimpleDateFormat(
-            "HH:mm:ss",
-            Locale.getDefault()
-        ).format(Date(result.updatedAt))
+        timeView.text = "Updated: " +
+            SimpleDateFormat(
+                "HH:mm:ss",
+                Locale.getDefault()
+            ).format(Date(result.updatedAt))
 
-        timeView.text = "Updated: $time"
-        reasonView.text = result.reason
+        reasonView.text =
+            "${result.reason} | Candles: ${result.candleCount}"
     }
 
     override fun onDestroy() {
@@ -208,4 +242,3 @@ class OverlayWindow : Service() {
         super.onDestroy()
     }
 }
-
