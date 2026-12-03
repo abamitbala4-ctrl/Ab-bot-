@@ -207,7 +207,6 @@ class OverlayWindow : Service() {
 
         signalView.text = result.signal.name
 
-        signalView.setTextColor(
             signalView.setTextColor(
     when (result.signal) {
         TradeSignal.BUY -> android.graphics.Color.GREEN
